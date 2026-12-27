@@ -1,0 +1,49 @@
+{
+  "name": "trizhax-ide",
+  "private": true,
+  "version": "1.0.0",
+  "description": "TRIZHAX IDE — Responsive browser-based online IDE with real local execution, Monaco Editor, xterm.js terminal, live preview, local storage, ZIP import/export, extensions, and isolated cloud Linux desktop GUI runner.",
+  "type": "module",
+  "scripts": {
+    "dev": "vite --port 5173",
+    "auth-server": "node server/auth-server.mjs",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview --port 4173",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "dependencies": {
+    "@monaco-editor/react": "^4.7.0",
+    "@xterm/addon-fit": "^0.10.0",
+    "@xterm/addon-web-links": "^0.11.0",
+    "@xterm/xterm": "^5.5.0",
+    "clsx": "^2.1.1",
+    "dompurify": "^3.2.4",
+    "idb": "^8.0.2",
+    "jszip": "^3.10.1",
+    "lucide-react": "^0.487.0",
+    "marked": "^15.0.7",
+    "monaco-editor": "^0.52.2",
+    "prettier": "^3.5.3",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "sql.js": "^1.13.0",
+    "sucrase": "^3.35.0"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.1.3",
+    "@types/dompurify": "^3.2.0",
+    "@types/node": "^22.13.14",
+    "@types/react": "^19.1.0",
+    "@types/react-dom": "^19.1.0",
+    "@types/sql.js": "^1.4.9",
+    "@vitejs/plugin-react": "^4.3.4",
+    "fake-indexeddb": "^6.0.0",
+    "jsdom": "^26.0.0",
+    "tailwindcss": "^4.1.3",
+    "typescript": "^5.8.2",
+    "vite": "^6.2.5",
+    "vitest": "^3.1.1"
+  }
+}

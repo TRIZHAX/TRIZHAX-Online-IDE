@@ -1,0 +1,27 @@
+services:
+  trizhax-sandbox-image:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: trizhax-sandbox:latest
+    profiles: ["build-only"]
+
+  trizhax-runner:
+    image: node:22-alpine
+    container_name: trizhax-cloud-runner
+    working_dir: /app
+    command: ["node", "server.mjs"]
+    ports:
+      - "127.0.0.1:8787:8787"
+    environment:
+      - PORT=8787
+      - SANDBOX_IMAGE=trizhax-sandbox:latest
+      - MAX_MEMORY_MB=512
+      - MAX_CPUS=1.0
+      - MAX_TIMEOUT_SEC=60
+      - ALLOWED_ORIGIN=*
+      - RUNNER_TOKEN=${RUNNER_TOKEN:-}
+    volumes:
+      - ./server.mjs:/app/server.mjs:ro
+      - /var/run/docker.sock:/var/run/docker.sock
+    restart: unless-stopped
