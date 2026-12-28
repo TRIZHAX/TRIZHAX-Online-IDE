@@ -164,10 +164,10 @@ export function StorageModal({
                   </div>
                   <button
                     type="button"
-                    disabled={projects.length <= 1}
                     onClick={() => onDeleteProject(p.id)}
-                    className="p-1.5 rounded text-slate-400 hover:text-rose-400 disabled:opacity-30 cursor-pointer"
-                    title={projects.length <= 1 ? 'Keep at least one project' : 'Delete project'}
+                    className="p-1.5 rounded text-slate-400 hover:text-rose-400 cursor-pointer"
+                    title={`Delete "${p.name}"`}
+                    aria-label={`Delete project ${p.name}`}
                   >
                     <Trash2 className="w-3.5 h-3.5" />
                   </button>

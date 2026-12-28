@@ -30,11 +30,16 @@ async function getDirHandleForPath(
   return current;
 }
 
+function isNotFoundError(err: unknown): boolean {
+  return Boolean(err && typeof err === 'object' && (err as { name?: string }).name === 'NotFoundError');
+}
+
 export async function opfsSaveFiles(projectId: string, files: ProjectFile[]): Promise<void> {
   const root = await getProjectsRoot();
   try {
     await root.removeEntry(projectId, { recursive: true });
-  } catch {
+  } catch (err) {
+    if (!isNotFoundError(err)) throw err;
   }
   const projectDir = await root.getDirectoryHandle(projectId, { create: true });
 
@@ -91,7 +96,8 @@ export async function opfsDeleteProject(projectId: string): Promise<void> {
   try {
     const root = await getProjectsRoot();
     await root.removeEntry(projectId, { recursive: true });
-  } catch {
+  } catch (err) {
+    if (!isNotFoundError(err)) throw err;
   }
 }
 
@@ -117,6 +123,7 @@ export async function opfsClearAll(): Promise<void> {
   try {
     const opfsRoot = await navigator.storage.getDirectory();
     await opfsRoot.removeEntry(ROOT_DIR, { recursive: true });
-  } catch {
+  } catch (err) {
+    if (!isNotFoundError(err)) throw err;
   }
 }

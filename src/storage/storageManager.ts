@@ -102,16 +102,22 @@ export async function saveProjectAndFiles(
 export async function loadProjectFiles(project: ProjectRecord): Promise<ProjectFile[]> {
   if (project.storageBackend === 'opfs' && isOpfsSupported()) {
     const opfsFiles = await opfsLoadFiles(project.id);
-    if (opfsFiles && opfsFiles.length > 0) return opfsFiles;
+    if (opfsFiles !== null) return opfsFiles;
   }
   return idbLoadFiles(project.id);
 }
 
 export async function deleteProject(projectId: string): Promise<void> {
+  if (!projectId || !projectId.trim()) {
+    throw new Error('Invalid project ID.');
+  }
   if (isOpfsSupported()) {
     await opfsDeleteProject(projectId);
   }
   await idbDeleteProject(projectId);
+  if (getLastActiveProjectId() === projectId) {
+    setLastActiveProjectId(null);
+  }
 }
 
 export async function getStorageStats(): Promise<StorageStats> {

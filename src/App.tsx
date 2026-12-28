@@ -77,7 +77,7 @@ import { renderSafeMarkdown } from './runtimes/markdownRuntime';
 import { executeShellCommand, executeShellScript } from './runtimes/bashRuntime';
 import { executeInCloudRunner, probeCloudRunner } from './runtimes/cloudAdapter';
 import { detectDesktopGuiFramework, detectLanguageId, guessMimeType, isBinaryFileName } from './utils/detectLanguage';
-import { basename, collectParentFolders, dirname, extname, joinPath, normalizePath } from './utils/pathUtils';
+import { basename, collectParentFolders, dirname, extname, joinPath, normalizePath, validateWorkspacePath } from './utils/pathUtils';
 import { useViewportMode } from './hooks/useMediaQuery';
 import { useResizable } from './hooks/useResizable';
 import { TopBar } from './components/TopBar';
@@ -117,6 +117,8 @@ import {
   UploadProgressState,
 } from './types/sync';
 import {
+  idbDeleteSyncQueueForPath,
+  idbDeleteSyncQueueForProject,
   idbListSyncMetaForProject,
   idbListSyncQueue,
   idbPutSyncQueueItem,
@@ -285,6 +287,26 @@ export default function App(): React.ReactElement {
   const syncRunningRef = useRef(false);
   const toastIdRef = useRef(1);
   const hiddenZipImportRef = useRef<HTMLInputElement>(null);
+  const projectsRef = useRef<ProjectRecord[]>(projects);
+  const projectRef = useRef<ProjectRecord | null>(project);
+  const filesRef = useRef<ProjectFile[]>(files);
+  const openTabsRef = useRef<string[]>(openTabs);
+  const activeTabRef = useRef<string | null>(activeTab);
+  const languageRef = useRef<LanguageId>(language);
+  const gitRepoRef = useRef<GitRepoState | null>(gitRepo);
+  const dirtyTabsRef = useRef<Set<string>>(dirtyTabs);
+  const shellCwdRef = useRef<string>(shellCwd);
+  const deletedProjectIdsRef = useRef<Set<string>>(new Set());
+
+  projectsRef.current = projects;
+  projectRef.current = project;
+  filesRef.current = files;
+  openTabsRef.current = openTabs;
+  activeTabRef.current = activeTab;
+  languageRef.current = language;
+  gitRepoRef.current = gitRepo;
+  dirtyTabsRef.current = dirtyTabs;
+  shellCwdRef.current = shellCwd;
 
   const notify = useCallback((text: string, kind: ToastMessage['kind'] = 'info') => {
     const id = toastIdRef.current++;
@@ -694,14 +716,31 @@ export default function App(): React.ReactElement {
         const pulled = await pullProjectFromDrive(acct.sub, acct.email, summary);
         const backend = await saveProjectAndFiles(pulled.record, pulled.files);
         pulled.record.storageBackend = backend;
-        setProjects(await listProjects());
+        if (autoSaveTimerRef.current) {
+          clearTimeout(autoSaveTimerRef.current);
+          autoSaveTimerRef.current = null;
+        }
+        const nextList = await listProjects();
+        projectsRef.current = nextList;
+        projectRef.current = pulled.record;
+        filesRef.current = pulled.files;
+        openTabsRef.current = pulled.record.openTabs;
+        activeTabRef.current = pulled.record.activeTab;
+        languageRef.current = pulled.record.language;
+        dirtyTabsRef.current = new Set();
+        shellCwdRef.current = '';
+        setProjects(nextList);
         setProject(pulled.record);
         setFiles(pulled.files);
         setLanguage(pulled.record.language);
         setOpenTabs(pulled.record.openTabs);
         setActiveTab(pulled.record.activeTab);
+        setDirtyTabs(new Set());
+        setShellCwd('');
         setLastActiveProjectId(pulled.record.id);
-        setGitRepo(await loadOrInitGitRepo(pulled.record.id, pulled.files));
+        const repo = await loadOrInitGitRepo(pulled.record.id, pulled.files);
+        gitRepoRef.current = repo;
+        setGitRepo(repo);
         rebuildWebPreview(pulled.files, pulled.record.activeTab);
         await loadSyncMetaForActive(acct.sub, pulled.record.id);
         notify(`Pulled "${summary.name}" (${pulled.files.length} files) from Google Drive`, 'success');
@@ -868,12 +907,27 @@ export default function App(): React.ReactElement {
         notify(`Loaded shared project "${targetProject.name}"`, 'success');
       } else if (loadedList.length > 0) {
         const lastId = getLastActiveProjectId();
-        targetProject = loadedList.find((p) => p.id === lastId) || loadedList[0];
-        targetFiles = await loadProjectFiles(targetProject);
-        if (targetFiles.length === 0) {
-          const fallback = makeProjectFromTemplate(PROJECT_TEMPLATES[0]);
-          targetFiles = fallback.files;
-        }
+        const found = loadedList.find((p) => p.id === lastId) || loadedList[0];
+        const rawFiles = await loadProjectFiles(found);
+        targetFiles = rawFiles
+          .map((f) => ({ ...f, path: normalizePath(f.path) }))
+          .filter((f) => Boolean(f.path));
+        const normalizedFolders = Array.from(
+          new Set((found.folders || []).map(normalizePath).filter(Boolean))
+        ).sort();
+        const validOpenTabs = (found.openTabs || [])
+          .map(normalizePath)
+          .filter((t) => targetFiles.some((f) => f.path === t));
+        const rawActive = found.activeTab ? normalizePath(found.activeTab) : null;
+        const validActive = rawActive && targetFiles.some((f) => f.path === rawActive)
+          ? rawActive
+          : validOpenTabs[0] || targetFiles[0]?.path || null;
+        targetProject = {
+          ...found,
+          folders: normalizedFolders,
+          openTabs: validOpenTabs,
+          activeTab: validActive,
+        };
       } else {
         const defaultTpl =
           PROJECT_TEMPLATES.find((t) => t.id === DEFAULT_TEMPLATE_ID) || PROJECT_TEMPLATES[0];
@@ -886,12 +940,26 @@ export default function App(): React.ReactElement {
 
       if (cancelled || !targetProject) return;
 
+      const nextOpenTabs = targetProject.openTabs.filter((t) => targetFiles.some((f) => f.path === t));
+      const nextActiveTab =
+        targetProject.activeTab && targetFiles.some((f) => f.path === targetProject.activeTab)
+          ? targetProject.activeTab
+          : nextOpenTabs[0] || targetFiles[0]?.path || null;
+      const finalOpenTabs = nextOpenTabs.length > 0 ? nextOpenTabs : nextActiveTab ? [nextActiveTab] : [];
+
+      projectsRef.current = loadedList;
+      projectRef.current = targetProject;
+      filesRef.current = targetFiles;
+      openTabsRef.current = finalOpenTabs;
+      activeTabRef.current = nextActiveTab;
+      languageRef.current = targetProject.language;
+
       setProjects(loadedList);
       setProject(targetProject);
       setFiles(targetFiles);
       setLanguage(targetProject.language);
-      setOpenTabs(targetProject.openTabs.length > 0 ? targetProject.openTabs : targetFiles.slice(0, 1).map((f) => f.path));
-      setActiveTab(targetProject.activeTab || targetFiles[0]?.path || null);
+      setOpenTabs(finalOpenTabs);
+      setActiveTab(nextActiveTab);
       setLastActiveProjectId(targetProject.id);
       setSaveState({ status: 'saved', lastSavedAt: targetProject.updatedAt, backend: targetProject.storageBackend });
 
@@ -911,30 +979,59 @@ export default function App(): React.ReactElement {
   }, []);
 
   const persistProjectNow = useCallback(
-    async (proj: ProjectRecord, projFiles: ProjectFile[], tabs: string[], curTab: string | null, curLang: LanguageId) => {
+    async (
+      proj: ProjectRecord,
+      projFiles: ProjectFile[],
+      tabs: string[],
+      curTab: string | null,
+      curLang: LanguageId
+    ): Promise<boolean> => {
+      if (autoSaveTimerRef.current) {
+        clearTimeout(autoSaveTimerRef.current);
+        autoSaveTimerRef.current = null;
+      }
+      if (deletedProjectIdsRef.current.has(proj.id)) {
+        return false;
+      }
       setSaveState((prev) => ({ ...prev, status: 'saving' }));
       try {
+        const normalizedFolders = Array.from(
+          new Set((proj.folders || []).map(normalizePath).filter(Boolean))
+        ).sort();
         const updated: ProjectRecord = {
           ...proj,
+          folders: normalizedFolders,
           language: curLang,
           openTabs: tabs,
           activeTab: curTab,
           updatedAt: Date.now(),
         };
         const backend = await saveProjectAndFiles(updated, projFiles);
-        setProject({ ...updated, storageBackend: backend });
-        setProjects((prev) =>
-          [...prev.filter((p) => p.id !== updated.id), { ...updated, storageBackend: backend }].sort(
+        if (deletedProjectIdsRef.current.has(proj.id)) {
+          return false;
+        }
+        const savedRecord: ProjectRecord = { ...updated, storageBackend: backend };
+        if (projectRef.current?.id === savedRecord.id) {
+          projectRef.current = savedRecord;
+          setProject(savedRecord);
+        }
+        setProjects((prev) => {
+          const next = [...prev.filter((p) => p.id !== savedRecord.id), savedRecord].sort(
             (a, b) => b.updatedAt - a.updatedAt
-          )
-        );
+          );
+          projectsRef.current = next;
+          return next;
+        });
         setDirtyTabs(new Set());
-        setSaveState({ status: 'saved', lastSavedAt: Date.now(), backend });
+        dirtyTabsRef.current = new Set();
+        setSaveState({ status: 'saved', lastSavedAt: savedRecord.updatedAt, backend });
         refreshStorageStats();
+        return true;
       } catch (err) {
         const msg = (err as Error).message || 'Storage quota exceeded';
         setSaveState((prev) => ({ ...prev, status: 'error', errorMessage: msg }));
         notify(`Auto-save failed: ${msg}. Export a ZIP backup.`, 'error');
+        return false;
       }
     },
     [notify, refreshStorageStats]
@@ -942,17 +1039,50 @@ export default function App(): React.ReactElement {
 
   const scheduleAutoSave = useCallback(
     (nextFiles: ProjectFile[], nextTabs: string[], nextActive: string | null, nextLang: LanguageId, nextFolders?: string[]) => {
-      if (!project) return;
-      const projObj = nextFolders ? { ...project, folders: nextFolders } : project;
-      if (nextFolders) setProject(projObj);
+      const curProj = projectRef.current;
+      if (!curProj || deletedProjectIdsRef.current.has(curProj.id)) return;
+      const projObj = nextFolders ? { ...curProj, folders: nextFolders } : curProj;
+      if (nextFolders) {
+        projectRef.current = projObj;
+        setProject(projObj);
+      }
       setSaveState((prev) => ({ ...prev, status: 'unsaved' }));
       if (autoSaveTimerRef.current) clearTimeout(autoSaveTimerRef.current);
+      const targetProjId = projObj.id;
       autoSaveTimerRef.current = setTimeout(() => {
-        persistProjectNow(projObj, nextFiles, nextTabs, nextActive, nextLang);
+        autoSaveTimerRef.current = null;
+        if (deletedProjectIdsRef.current.has(targetProjId)) return;
+        if (projectRef.current?.id !== targetProjId) return;
+        void persistProjectNow(projObj, nextFiles, nextTabs, nextActive, nextLang);
       }, settings.autoSaveDelayMs);
     },
-    [persistProjectNow, project, settings.autoSaveDelayMs]
+    [persistProjectNow, settings.autoSaveDelayMs]
   );
+
+  const clearPendingSyncTimersForProject = useCallback((projectId: string) => {
+    const marker = `::${projectId}::`;
+    for (const [key, timer] of syncDebounceTimersRef.current.entries()) {
+      if (key.includes(marker)) {
+        clearTimeout(timer);
+        syncDebounceTimersRef.current.delete(key);
+      }
+    }
+  }, []);
+
+  const clearPendingSyncTimersForPath = useCallback((projectId: string, relPath: string, isFolder: boolean) => {
+    const clean = normalizePath(relPath);
+    const prefix = `${clean}/`;
+    const marker = `::${projectId}::`;
+    for (const [key, timer] of syncDebounceTimersRef.current.entries()) {
+      const idx = key.indexOf(marker);
+      if (idx === -1) continue;
+      const entryPath = normalizePath(key.slice(idx + marker.length));
+      if (entryPath === clean || (isFolder && entryPath.startsWith(prefix))) {
+        clearTimeout(timer);
+        syncDebounceTimersRef.current.delete(key);
+      }
+    }
+  }, []);
 
   useEffect(() => {
     if (!booted) return;
@@ -1440,13 +1570,33 @@ export default function App(): React.ReactElement {
   );
 
   const handleCreateFile = useCallback(
-    (rawPath: string, content = '') => {
-      const norm = normalizePath(rawPath);
-      if (!norm) return;
-      const existing = files.find((f) => f.path === norm);
+    async (rawPath: string, content = ''): Promise<boolean> => {
+      const checked = validateWorkspacePath(rawPath);
+      if (!checked.valid) {
+        notify(checked.error || 'Invalid file path.', 'error');
+        return false;
+      }
+      const norm = checked.path;
+      const curProj = projectRef.current;
+      const curFiles = filesRef.current;
+      const curTabs = openTabsRef.current;
+      const curActive = activeTabRef.current;
+      const curLang = languageRef.current;
+      if (!curProj) return false;
+
+      const prefix = `${norm}/`;
+      const collidesWithFolder =
+        curProj.folders.some((d) => normalizePath(d) === norm || normalizePath(d).startsWith(prefix)) ||
+        curFiles.some((f) => normalizePath(f.path).startsWith(prefix));
+      if (collidesWithFolder) {
+        notify(`Cannot create file "${norm}": a folder already exists with that path.`, 'error');
+        return false;
+      }
+
+      const existing = curFiles.find((f) => normalizePath(f.path) === norm);
       if (existing) {
         handleOpenFile(norm);
-        return;
+        return true;
       }
       const nextFile: ProjectFile = {
         path: norm,
@@ -1454,92 +1604,376 @@ export default function App(): React.ReactElement {
         mimeType: guessMimeType(norm),
         updatedAt: Date.now(),
       };
-      const nextFiles = [...files, nextFile];
-      const nextFolders = Array.from(new Set([...(project?.folders || []), ...collectParentFolders(norm)])).sort();
-      const nextTabs = openTabs.includes(norm) ? openTabs : [...openTabs, norm];
+      const nextFiles = [...curFiles, nextFile];
+      const nextFolders = Array.from(
+        new Set([...curProj.folders.map(normalizePath).filter(Boolean), ...collectParentFolders(norm)])
+      ).sort();
+      const nextProj = { ...curProj, folders: nextFolders };
+      const nextTabs = curTabs.includes(norm) ? curTabs : [...curTabs, norm];
+
+      projectRef.current = nextProj;
+      filesRef.current = nextFiles;
+      openTabsRef.current = nextTabs;
+      activeTabRef.current = norm;
+      setProject(nextProj);
       setFiles(nextFiles);
       setOpenTabs(nextTabs);
       setActiveTab(norm);
-      scheduleAutoSave(nextFiles, nextTabs, norm, language, nextFolders);
-      if (project) queueFileSync(project, nextFile, true);
+
+      const saved = await persistProjectNow(nextProj, nextFiles, nextTabs, norm, curLang);
+      if (!saved) {
+        projectRef.current = curProj;
+        filesRef.current = curFiles;
+        openTabsRef.current = curTabs;
+        activeTabRef.current = curActive;
+        setProject(curProj);
+        setFiles(curFiles);
+        setOpenTabs(curTabs);
+        setActiveTab(curActive);
+        notify(`Failed to create "${norm}".`, 'error');
+        return false;
+      }
+      queueFileSync(nextProj, nextFile, true);
       notify(`Created ${norm}`, 'success');
+      return true;
     },
-    [files, handleOpenFile, language, notify, openTabs, project, queueFileSync, scheduleAutoSave]
+    [handleOpenFile, notify, persistProjectNow, queueFileSync]
   );
 
   const handleCreateFolder = useCallback(
-    (rawPath: string) => {
-      const norm = normalizePath(rawPath);
-      if (!norm || !project) return;
-      const nextFolders = Array.from(new Set([...project.folders, ...collectParentFolders(norm), norm])).sort();
-      scheduleAutoSave(files, openTabs, activeTab, language, nextFolders);
-      queueStructuralSync('create-folder', project, norm);
+    async (rawPath: string): Promise<boolean> => {
+      const checked = validateWorkspacePath(rawPath);
+      if (!checked.valid) {
+        notify(checked.error || 'Invalid folder path.', 'error');
+        return false;
+      }
+      const norm = checked.path;
+      const curProj = projectRef.current;
+      const curFiles = filesRef.current;
+      const curTabs = openTabsRef.current;
+      const curActive = activeTabRef.current;
+      const curLang = languageRef.current;
+      if (!curProj) return false;
+
+      if (curFiles.some((f) => normalizePath(f.path) === norm)) {
+        notify(`Cannot create folder "${norm}": a file already exists with that path.`, 'error');
+        return false;
+      }
+
+      const normFolders = curProj.folders.map(normalizePath).filter(Boolean);
+      const alreadyExists =
+        normFolders.includes(norm) || curFiles.some((f) => normalizePath(f.path).startsWith(`${norm}/`));
+      if (alreadyExists) {
+        notify(`Folder "${norm}/" already exists.`, 'info');
+        return true;
+      }
+
+      const nextFolders = Array.from(
+        new Set([...normFolders, ...collectParentFolders(norm), norm])
+      ).sort();
+      const nextProj = { ...curProj, folders: nextFolders };
+
+      projectRef.current = nextProj;
+      setProject(nextProj);
+
+      const saved = await persistProjectNow(nextProj, curFiles, curTabs, curActive, curLang);
+      if (!saved) {
+        projectRef.current = curProj;
+        setProject(curProj);
+        notify(`Failed to create folder "${norm}/".`, 'error');
+        return false;
+      }
+      queueStructuralSync('create-folder', nextProj, norm);
       notify(`Created folder ${norm}/`, 'success');
+      return true;
     },
-    [activeTab, files, language, notify, openTabs, project, queueStructuralSync, scheduleAutoSave]
+    [notify, persistProjectNow, queueStructuralSync]
   );
 
   const handleRenamePath = useCallback(
-    (oldPath: string, newPath: string, isFolder: boolean) => {
-      const from = normalizePath(oldPath);
-      const to = normalizePath(newPath);
-      if (!from || !to || from === to || !project) return;
+    async (oldPath: string, newPath: string, isFolder: boolean): Promise<boolean> => {
+      const checkFrom = validateWorkspacePath(oldPath);
+      if (!checkFrom.valid) {
+        notify(checkFrom.error || 'Invalid source path.', 'error');
+        return false;
+      }
+      const checkTo = validateWorkspacePath(newPath);
+      if (!checkTo.valid) {
+        notify(checkTo.error || 'Invalid destination path.', 'error');
+        return false;
+      }
+      const from = checkFrom.path;
+      const to = checkTo.path;
+      if (from === to) return true;
 
+      const curProj = projectRef.current;
+      const curFiles = filesRef.current;
+      const curTabs = openTabsRef.current;
+      const curActive = activeTabRef.current;
+      const curLang = languageRef.current;
+      const curDirty = dirtyTabsRef.current;
+      const curGit = gitRepoRef.current;
+      const curCwd = shellCwdRef.current;
+      if (!curProj) return false;
+
+      const normFolders = curProj.folders.map(normalizePath).filter(Boolean);
+      const prefix = `${from}/`;
+      const toPrefix = `${to}/`;
       let nextFiles: ProjectFile[];
       let nextFolders: string[];
       let nextTabs: string[];
-      let nextActive = activeTab;
+      let nextActive = curActive;
+      let nextDirty: Set<string>;
+      let nextGit = curGit;
+      let nextCwd = curCwd;
 
       if (isFolder) {
-        const prefix = `${from}/`;
-        nextFiles = files.map((f) =>
-          f.path.startsWith(prefix) ? { ...f, path: `${to}/${f.path.slice(prefix.length)}`, updatedAt: Date.now() } : f
-        );
-        nextFolders = project.folders.map((d) =>
+        const exists =
+          normFolders.some((d) => d === from || d.startsWith(prefix)) ||
+          curFiles.some((f) => normalizePath(f.path).startsWith(prefix));
+        if (!exists) {
+          notify(`Cannot rename "${from}": folder not found.`, 'error');
+          return false;
+        }
+        if (to.startsWith(prefix)) {
+          notify(`Cannot move folder "${from}" into its own subfolder "${to}".`, 'error');
+          return false;
+        }
+        const collides =
+          curFiles.some((f) => normalizePath(f.path) === to || normalizePath(f.path).startsWith(toPrefix)) ||
+          normFolders.some((d) => d === to || d.startsWith(toPrefix));
+        if (collides) {
+          notify(`An item already exists at "${to}".`, 'warn');
+          return false;
+        }
+        nextFiles = curFiles.map((f) => {
+          const nf = normalizePath(f.path);
+          return nf.startsWith(prefix) ? { ...f, path: `${to}/${nf.slice(prefix.length)}`, updatedAt: Date.now() } : f;
+        });
+        const remapped = normFolders.map((d) =>
           d === from ? to : d.startsWith(prefix) ? `${to}/${d.slice(prefix.length)}` : d
         );
-        nextTabs = openTabs.map((t) => (t.startsWith(prefix) ? `${to}/${t.slice(prefix.length)}` : t));
-        if (nextActive && nextActive.startsWith(prefix)) {
-          nextActive = `${to}/${nextActive.slice(prefix.length)}`;
+        nextFolders = Array.from(new Set([...remapped, ...collectParentFolders(to), to])).sort();
+        nextTabs = curTabs.map((t) => {
+          const nt = normalizePath(t);
+          return nt.startsWith(prefix) ? `${to}/${nt.slice(prefix.length)}` : t;
+        });
+        if (nextActive && normalizePath(nextActive).startsWith(prefix)) {
+          nextActive = `${to}/${normalizePath(nextActive).slice(prefix.length)}`;
         }
+        nextDirty = new Set<string>();
+        for (const d of curDirty) {
+          const nd = normalizePath(d);
+          nextDirty.add(nd.startsWith(prefix) ? `${to}/${nd.slice(prefix.length)}` : d);
+        }
+        if (curGit) {
+          const staged = curGit.stagedPaths.map((p) => {
+            const np = normalizePath(p);
+            return np.startsWith(prefix) ? `${to}/${np.slice(prefix.length)}` : p;
+          });
+          if (staged.some((p, i) => p !== curGit.stagedPaths[i])) {
+            nextGit = { ...curGit, stagedPaths: staged };
+          }
+        }
+        const nc = normalizePath(curCwd);
+        if (nc === from) nextCwd = to;
+        else if (nc.startsWith(prefix)) nextCwd = `${to}/${nc.slice(prefix.length)}`;
       } else {
-        if (files.some((f) => f.path === to)) {
-          notify(`A file already exists at "${to}".`, 'warn');
-          return;
+        const exists = curFiles.some((f) => normalizePath(f.path) === from);
+        if (!exists) {
+          notify(`Cannot rename "${from}": file not found.`, 'error');
+          return false;
         }
-        nextFiles = files.map((f) => (f.path === from ? { ...f, path: to, updatedAt: Date.now() } : f));
-        nextFolders = Array.from(new Set([...project.folders, ...collectParentFolders(to)])).sort();
-        nextTabs = openTabs.map((t) => (t === from ? to : t));
-        if (nextActive === from) nextActive = to;
+        const collides =
+          curFiles.some((f) => normalizePath(f.path) === to) ||
+          normFolders.some((d) => d === to || d.startsWith(toPrefix)) ||
+          curFiles.some((f) => normalizePath(f.path).startsWith(toPrefix));
+        if (collides) {
+          notify(`An item already exists at "${to}".`, 'warn');
+          return false;
+        }
+        nextFiles = curFiles.map((f) =>
+          normalizePath(f.path) === from ? { ...f, path: to, updatedAt: Date.now() } : f
+        );
+        nextFolders = Array.from(new Set([...normFolders, ...collectParentFolders(to)])).sort();
+        nextTabs = curTabs.map((t) => (normalizePath(t) === from ? to : t));
+        if (nextActive && normalizePath(nextActive) === from) nextActive = to;
+        nextDirty = new Set<string>();
+        for (const d of curDirty) {
+          nextDirty.add(normalizePath(d) === from ? to : d);
+        }
+        if (curGit) {
+          const staged = curGit.stagedPaths.map((p) => (normalizePath(p) === from ? to : p));
+          if (staged.some((p, i) => p !== curGit.stagedPaths[i])) {
+            nextGit = { ...curGit, stagedPaths: staged };
+          }
+        }
       }
 
+      const nextProj = { ...curProj, folders: nextFolders };
+      projectRef.current = nextProj;
+      filesRef.current = nextFiles;
+      openTabsRef.current = nextTabs;
+      activeTabRef.current = nextActive;
+      dirtyTabsRef.current = nextDirty;
+      shellCwdRef.current = nextCwd;
+      setProject(nextProj);
       setFiles(nextFiles);
       setOpenTabs(nextTabs);
       setActiveTab(nextActive);
-      scheduleAutoSave(nextFiles, nextTabs, nextActive, language, nextFolders);
-      queueStructuralSync(isFolder ? 'rename-folder' : 'rename-file', project, to, from);
+      setDirtyTabs(nextDirty);
+      if (nextCwd !== curCwd) setShellCwd(nextCwd);
+
+      const saved = await persistProjectNow(nextProj, nextFiles, nextTabs, nextActive, curLang);
+      if (!saved) {
+        projectRef.current = curProj;
+        filesRef.current = curFiles;
+        openTabsRef.current = curTabs;
+        activeTabRef.current = curActive;
+        dirtyTabsRef.current = curDirty;
+        shellCwdRef.current = curCwd;
+        setProject(curProj);
+        setFiles(curFiles);
+        setOpenTabs(curTabs);
+        setActiveTab(curActive);
+        setDirtyTabs(curDirty);
+        setShellCwd(curCwd);
+        notify(`Failed to move "${from}" to "${to}".`, 'error');
+        return false;
+      }
+      if (nextGit && nextGit !== curGit) {
+        gitRepoRef.current = nextGit;
+        setGitRepo(nextGit);
+        await saveGitRepo(nextGit).catch(() => {});
+      }
+      clearPendingSyncTimersForPath(curProj.id, from, isFolder);
+      await idbDeleteSyncQueueForPath(curProj.id, from, isFolder).catch(() => {});
+      queueStructuralSync(isFolder ? 'rename-folder' : 'rename-file', nextProj, to, from);
+      if (previewMode === 'web') rebuildWebPreview(nextFiles, nextActive);
       notify(`Moved to ${to}`, 'info');
+      return true;
     },
-    [activeTab, files, language, notify, openTabs, project, queueStructuralSync, scheduleAutoSave]
+    [clearPendingSyncTimersForPath, notify, persistProjectNow, previewMode, queueStructuralSync, rebuildWebPreview]
   );
 
   const handleDeletePath = useCallback(
-    (path: string, isFolder: boolean) => {
-      const target = normalizePath(path);
-      if (!target || !project) return;
+    async (path: string, isFolder: boolean): Promise<boolean> => {
+      const checked = validateWorkspacePath(path);
+      if (!checked.valid) {
+        notify(checked.error || 'Invalid path.', 'error');
+        return false;
+      }
+      const target = checked.path;
+      const curProj = projectRef.current;
+      const curFiles = filesRef.current;
+      const curTabs = openTabsRef.current;
+      const curActive = activeTabRef.current;
+      const curLang = languageRef.current;
+      const curDirty = dirtyTabsRef.current;
+      const curGit = gitRepoRef.current;
+      const curCwd = shellCwdRef.current;
+      if (!curProj) return false;
+
       const prefix = `${target}/`;
-      const nextFiles = isFolder ? files.filter((f) => !f.path.startsWith(prefix)) : files.filter((f) => f.path !== target);
-      const nextFolders = isFolder ? project.folders.filter((d) => d !== target && !d.startsWith(prefix)) : project.folders;
-      const nextTabs = isFolder ? openTabs.filter((t) => !t.startsWith(prefix)) : openTabs.filter((t) => t !== target);
-      const nextActive = nextTabs.includes(activeTab || '') ? activeTab : nextTabs[0] || null;
+      const normFolders = curProj.folders.map(normalizePath).filter(Boolean);
+      const exists = isFolder
+        ? normFolders.some((d) => d === target || d.startsWith(prefix)) ||
+          curFiles.some((f) => normalizePath(f.path).startsWith(prefix))
+        : curFiles.some((f) => normalizePath(f.path) === target);
+
+      if (!exists) {
+        notify(`Cannot delete "${target}": ${isFolder ? 'folder' : 'file'} not found.`, 'error');
+        return false;
+      }
+
+      const nextFiles = isFolder
+        ? curFiles.filter((f) => !normalizePath(f.path).startsWith(prefix))
+        : curFiles.filter((f) => normalizePath(f.path) !== target);
+      const nextFolders = isFolder
+        ? normFolders.filter((d) => d !== target && !d.startsWith(prefix))
+        : normFolders;
+      const nextTabs = isFolder
+        ? curTabs.filter((t) => !normalizePath(t).startsWith(prefix))
+        : curTabs.filter((t) => normalizePath(t) !== target);
+      const nextActive = curActive && nextTabs.includes(curActive) ? curActive : nextTabs[0] || null;
+      const nextDirty = new Set<string>();
+      for (const d of curDirty) {
+        const nd = normalizePath(d);
+        if (isFolder ? !nd.startsWith(prefix) : nd !== target) {
+          nextDirty.add(d);
+        }
+      }
+      let nextGit = curGit;
+      if (curGit) {
+        const nextStaged = curGit.stagedPaths.filter((p) => {
+          const np = normalizePath(p);
+          return isFolder ? !np.startsWith(prefix) : np !== target;
+        });
+        if (nextStaged.length !== curGit.stagedPaths.length) {
+          nextGit = { ...curGit, stagedPaths: nextStaged };
+        }
+      }
+      const normCwd = normalizePath(curCwd);
+      const nextCwd =
+        isFolder && (normCwd === target || normCwd.startsWith(prefix))
+          ? dirname(target)
+          : curCwd;
+
+      const nextProj = { ...curProj, folders: nextFolders };
+      projectRef.current = nextProj;
+      filesRef.current = nextFiles;
+      openTabsRef.current = nextTabs;
+      activeTabRef.current = nextActive;
+      dirtyTabsRef.current = nextDirty;
+      shellCwdRef.current = nextCwd;
+      setProject(nextProj);
       setFiles(nextFiles);
       setOpenTabs(nextTabs);
       setActiveTab(nextActive);
-      scheduleAutoSave(nextFiles, nextTabs, nextActive, language, nextFolders);
-      queueStructuralSync(isFolder ? 'delete-folder' : 'delete-file', project, target);
-      notify(`Deleted ${target}`, 'info');
+      setDirtyTabs(nextDirty);
+      if (nextCwd !== curCwd) setShellCwd(nextCwd);
+
+      const saved = await persistProjectNow(nextProj, nextFiles, nextTabs, nextActive, curLang);
+      if (!saved) {
+        projectRef.current = curProj;
+        filesRef.current = curFiles;
+        openTabsRef.current = curTabs;
+        activeTabRef.current = curActive;
+        dirtyTabsRef.current = curDirty;
+        shellCwdRef.current = curCwd;
+        setProject(curProj);
+        setFiles(curFiles);
+        setOpenTabs(curTabs);
+        setActiveTab(curActive);
+        setDirtyTabs(curDirty);
+        setShellCwd(curCwd);
+        notify(`Failed to delete "${target}". Please try again.`, 'error');
+        return false;
+      }
+
+      if (nextGit && nextGit !== curGit) {
+        gitRepoRef.current = nextGit;
+        setGitRepo(nextGit);
+        await saveGitRepo(nextGit).catch(() => {});
+      }
+      clearPendingSyncTimersForPath(curProj.id, target, isFolder);
+      await idbDeleteSyncQueueForPath(curProj.id, target, isFolder).catch(() => {});
+      setFileSyncStatuses((prev) => {
+        const next = { ...prev };
+        for (const k of Object.keys(next)) {
+          const nk = normalizePath(k);
+          if (nk === target || (isFolder && nk.startsWith(prefix))) {
+            delete next[k];
+          }
+        }
+        return next;
+      });
+      queueStructuralSync(isFolder ? 'delete-folder' : 'delete-file', nextProj, target);
+      if (previewMode === 'web') rebuildWebPreview(nextFiles, nextActive);
+      notify(`Deleted ${isFolder ? `${target}/` : target}`, 'info');
+      return true;
     },
-    [activeTab, files, language, notify, openTabs, project, queueStructuralSync, scheduleAutoSave]
+    [clearPendingSyncTimersForPath, notify, persistProjectNow, previewMode, queueStructuralSync, rebuildWebPreview]
   );
 
   const handleDuplicateFile = useCallback(
@@ -1572,11 +2006,17 @@ export default function App(): React.ReactElement {
 
   const handleUploadFiles = useCallback(
     async (fileList: FileList, targetFolder = '') => {
-      if (!project) return;
+      const curProj = projectRef.current;
+      const curFiles = filesRef.current;
+      const curTabs = openTabsRef.current;
+      const curActive = activeTabRef.current;
+      const curLang = languageRef.current;
+      if (!curProj) return;
       const added: ProjectFile[] = [];
       for (const f of Array.from(fileList)) {
-        const dest = normalizePath(joinPath(targetFolder, f.name));
-        if (!dest) continue;
+        const checked = validateWorkspacePath(joinPath(targetFolder, f.name));
+        if (!checked.valid) continue;
+        const dest = checked.path;
         const binary = isBinaryFileName(f.name);
         const content = binary
           ? await new Promise<string>((resolve) => {
@@ -1594,20 +2034,31 @@ export default function App(): React.ReactElement {
         });
       }
       if (added.length === 0) return;
-      const map = new Map(files.map((f) => [f.path, f]));
+      const map = new Map(curFiles.map((f) => [normalizePath(f.path), f]));
       for (const a of added) map.set(a.path, a);
       const nextFiles = Array.from(map.values());
       const nextFolders = Array.from(
-        new Set([...project.folders, ...added.flatMap((a) => collectParentFolders(a.path))])
+        new Set([...curProj.folders.map(normalizePath).filter(Boolean), ...added.flatMap((a) => collectParentFolders(a.path))])
       ).sort();
+      const nextProj = { ...curProj, folders: nextFolders };
+      projectRef.current = nextProj;
+      filesRef.current = nextFiles;
+      setProject(nextProj);
       setFiles(nextFiles);
-      scheduleAutoSave(nextFiles, openTabs, activeTab, language, nextFolders);
+      const saved = await persistProjectNow(nextProj, nextFiles, curTabs, curActive, curLang);
+      if (!saved) {
+        projectRef.current = curProj;
+        filesRef.current = curFiles;
+        setProject(curProj);
+        setFiles(curFiles);
+        return;
+      }
       for (const a of added) {
-        queueFileSync(project, a, true);
+        queueFileSync(nextProj, a, true);
       }
       notify(`Uploaded ${added.length} file${added.length === 1 ? '' : 's'}`, 'success');
     },
-    [activeTab, files, language, notify, openTabs, project, queueFileSync, scheduleAutoSave]
+    [notify, persistProjectNow, queueFileSync]
   );
 
   const handleImportZip = useCallback(
@@ -1639,14 +2090,31 @@ export default function App(): React.ReactElement {
         };
         const backend = await saveProjectAndFiles(rec, imported.files);
         rec.storageBackend = backend;
-        setProjects(await listProjects());
+        if (autoSaveTimerRef.current) {
+          clearTimeout(autoSaveTimerRef.current);
+          autoSaveTimerRef.current = null;
+        }
+        const nextList = await listProjects();
+        projectsRef.current = nextList;
+        projectRef.current = rec;
+        filesRef.current = imported.files;
+        openTabsRef.current = rec.openTabs;
+        activeTabRef.current = rec.activeTab;
+        languageRef.current = detectedLang;
+        dirtyTabsRef.current = new Set();
+        shellCwdRef.current = '';
+        setProjects(nextList);
         setProject(rec);
         setFiles(imported.files);
         setLanguage(detectedLang);
         setOpenTabs(rec.openTabs);
         setActiveTab(rec.activeTab);
+        setDirtyTabs(new Set());
+        setShellCwd('');
         setLastActiveProjectId(rec.id);
-        setGitRepo(await loadOrInitGitRepo(rec.id, imported.files));
+        const repo = await loadOrInitGitRepo(rec.id, imported.files);
+        gitRepoRef.current = repo;
+        setGitRepo(repo);
         rebuildWebPreview(imported.files, rec.activeTab);
         refreshStorageStats();
         if (authSession.authenticated && authSession.activeAccount) {
@@ -1677,24 +2145,171 @@ export default function App(): React.ReactElement {
   }, [files, notify, project]);
 
   const handleSwitchProject = useCallback(
-    async (projectId: string) => {
-      const target = projects.find((p) => p.id === projectId);
-      if (!target) return;
+    async (projectId: string, listOverride?: ProjectRecord[]) => {
+      const sourceList = listOverride || projectsRef.current;
+      const found = sourceList.find((p) => p.id === projectId);
+      if (!found) return;
+      if (autoSaveTimerRef.current) {
+        clearTimeout(autoSaveTimerRef.current);
+        autoSaveTimerRef.current = null;
+        const prevProj = projectRef.current;
+        if (prevProj && prevProj.id !== projectId && !deletedProjectIdsRef.current.has(prevProj.id)) {
+          await persistProjectNow(prevProj, filesRef.current, openTabsRef.current, activeTabRef.current, languageRef.current);
+        }
+      }
       handleStop();
-      const targetFiles = await loadProjectFiles(target);
+      const rawFiles = await loadProjectFiles(found);
+      const targetFiles = rawFiles
+        .map((f) => ({ ...f, path: normalizePath(f.path) }))
+        .filter((f) => Boolean(f.path));
+      const normFolders = Array.from(
+        new Set((found.folders || []).map(normalizePath).filter(Boolean))
+      ).sort();
+      const validOpenTabs = (found.openTabs || [])
+        .map(normalizePath)
+        .filter((t) => targetFiles.some((f) => f.path === t));
+      const rawActive = found.activeTab ? normalizePath(found.activeTab) : null;
+      const validActive =
+        rawActive && targetFiles.some((f) => f.path === rawActive)
+          ? rawActive
+          : validOpenTabs[0] || targetFiles[0]?.path || null;
+      const finalOpenTabs = validOpenTabs.length > 0 ? validOpenTabs : validActive ? [validActive] : [];
+      const target: ProjectRecord = {
+        ...found,
+        folders: normFolders,
+        openTabs: finalOpenTabs,
+        activeTab: validActive,
+      };
+      projectRef.current = target;
+      filesRef.current = targetFiles;
+      openTabsRef.current = finalOpenTabs;
+      activeTabRef.current = validActive;
+      languageRef.current = target.language;
+      dirtyTabsRef.current = new Set();
+      shellCwdRef.current = '';
+
       setProject(target);
       setFiles(targetFiles);
       setLanguage(target.language);
-      setOpenTabs(target.openTabs.length > 0 ? target.openTabs : targetFiles.slice(0, 1).map((f) => f.path));
-      setActiveTab(target.activeTab || targetFiles[0]?.path || null);
+      setOpenTabs(finalOpenTabs);
+      setActiveTab(validActive);
       setDirtyTabs(new Set());
       setShellCwd('');
       setLastActiveProjectId(target.id);
-      setGitRepo(await loadOrInitGitRepo(target.id, targetFiles));
-      rebuildWebPreview(targetFiles, target.activeTab);
+      setSaveState({ status: 'saved', lastSavedAt: target.updatedAt, backend: target.storageBackend });
+      const repo = await loadOrInitGitRepo(target.id, targetFiles);
+      gitRepoRef.current = repo;
+      setGitRepo(repo);
+      rebuildWebPreview(targetFiles, validActive);
       notify(`Opened project "${target.name}"`, 'info');
     },
-    [handleStop, notify, projects, rebuildWebPreview]
+    [handleStop, notify, persistProjectNow, rebuildWebPreview]
+  );
+
+  const handleDeleteProject = useCallback(
+    async (projectId: string): Promise<boolean> => {
+      const target = projectsRef.current.find((p) => p.id === projectId);
+      if (!target) {
+        notify('Project not found.', 'error');
+        return false;
+      }
+      const isDeletingActive = projectRef.current?.id === projectId;
+      deletedProjectIdsRef.current.add(projectId);
+      if (isDeletingActive && autoSaveTimerRef.current) {
+        clearTimeout(autoSaveTimerRef.current);
+        autoSaveTimerRef.current = null;
+      }
+      clearPendingSyncTimersForProject(projectId);
+      if (isDeletingActive) handleStop();
+
+      try {
+        await idbDeleteSyncQueueForProject(projectId).catch(() => {});
+        await deleteProject(projectId);
+      } catch (err) {
+        deletedProjectIdsRef.current.delete(projectId);
+        notify(`Failed to delete project "${target.name}": ${(err as Error).message}`, 'error');
+        return false;
+      }
+
+      let remaining = await listProjects();
+      if (isDeletingActive) {
+        setProjectSyncMeta([]);
+        setFileSyncStatuses({});
+        if (remaining.length > 0) {
+          projectsRef.current = remaining;
+          setProjects(remaining);
+          await handleSwitchProject(remaining[0].id, remaining);
+        } else {
+          const now = Date.now();
+          const blank: ProjectRecord = {
+            id: `proj-${now.toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+            name: 'Untitled Project',
+            description: 'Empty workspace',
+            language: 'html',
+            folders: [],
+            createdAt: now,
+            updatedAt: now,
+            storageBackend: 'idb',
+            openTabs: [],
+            activeTab: null,
+          };
+          const backend = await saveProjectAndFiles(blank, []);
+          blank.storageBackend = backend;
+          remaining = [blank];
+          projectsRef.current = remaining;
+          projectRef.current = blank;
+          filesRef.current = [];
+          openTabsRef.current = [];
+          activeTabRef.current = null;
+          languageRef.current = blank.language;
+          dirtyTabsRef.current = new Set();
+          shellCwdRef.current = '';
+
+          setProjects(remaining);
+          setProject(blank);
+          setFiles([]);
+          setLanguage(blank.language);
+          setOpenTabs([]);
+          setActiveTab(null);
+          setDirtyTabs(new Set());
+          setShellCwd('');
+          setLastActiveProjectId(blank.id);
+          setSaveState({ status: 'saved', lastSavedAt: blank.updatedAt, backend });
+          const repo = await loadOrInitGitRepo(blank.id, []);
+          gitRepoRef.current = repo;
+          setGitRepo(repo);
+          rebuildWebPreview([], null);
+        }
+      } else {
+        projectsRef.current = remaining;
+        setProjects(remaining);
+      }
+
+      refreshStorageStats();
+      notify(`Deleted project "${target.name}"`, 'info');
+      return true;
+    },
+    [clearPendingSyncTimersForProject, handleStop, handleSwitchProject, notify, rebuildWebPreview, refreshStorageStats]
+  );
+
+  const requestDeleteProject = useCallback(
+    (projectId: string) => {
+      const target = projectsRef.current.find((p) => p.id === projectId);
+      if (!target) {
+        notify('Project not found.', 'error');
+        return;
+      }
+      setPromptDialog({
+        mode: 'confirm',
+        title: 'Delete Project?',
+        message: `Permanently delete project "${target.name}" and all of its files and folders from local storage?`,
+        confirmLabel: 'Delete',
+        onConfirm: () => {
+          void handleDeleteProject(projectId);
+        },
+      });
+    },
+    [handleDeleteProject, notify]
   );
 
   const handleCreateFromTemplate = useCallback(
@@ -1703,7 +2318,20 @@ export default function App(): React.ReactElement {
       const created = makeProjectFromTemplate(tpl, customName);
       const backend = await saveProjectAndFiles(created.record, created.files);
       created.record.storageBackend = backend;
-      setProjects(await listProjects());
+      if (autoSaveTimerRef.current) {
+        clearTimeout(autoSaveTimerRef.current);
+        autoSaveTimerRef.current = null;
+      }
+      const nextList = await listProjects();
+      projectsRef.current = nextList;
+      projectRef.current = created.record;
+      filesRef.current = created.files;
+      openTabsRef.current = created.record.openTabs;
+      activeTabRef.current = created.record.activeTab;
+      languageRef.current = created.record.language;
+      dirtyTabsRef.current = new Set();
+      shellCwdRef.current = '';
+      setProjects(nextList);
       setProject(created.record);
       setFiles(created.files);
       setLanguage(created.record.language);
@@ -1712,7 +2340,9 @@ export default function App(): React.ReactElement {
       setDirtyTabs(new Set());
       setShellCwd('');
       setLastActiveProjectId(created.record.id);
-      setGitRepo(await loadOrInitGitRepo(created.record.id, created.files));
+      const repo = await loadOrInitGitRepo(created.record.id, created.files);
+      gitRepoRef.current = repo;
+      setGitRepo(repo);
       rebuildWebPreview(created.files, created.record.activeTab);
       refreshStorageStats();
       if (authSession.authenticated && authSession.activeAccount) {
@@ -1727,28 +2357,62 @@ export default function App(): React.ReactElement {
   );
 
   const makeShellContext = () => ({
-    cwd: shellCwd,
-    projectName: project?.name || 'MyProject',
-    files,
-    folders: project?.folders || [],
+    cwd: shellCwdRef.current,
+    projectName: projectRef.current?.name || 'MyProject',
+    files: filesRef.current,
+    folders: projectRef.current?.folders || [],
     createFile: (p: string, c: string) => {
-      const norm = normalizePath(p);
-      setFiles((prev) => {
-        const exists = prev.some((f) => f.path === norm);
-        const next = exists
-          ? prev.map((f) => (f.path === norm ? { ...f, content: c, updatedAt: Date.now() } : f))
-          : [...prev, { path: norm, content: c, mimeType: guessMimeType(norm), updatedAt: Date.now() }];
-        scheduleAutoSave(next, openTabs, activeTab, language);
-        if (project) {
-          const target = next.find((f) => f.path === norm);
-          if (target) queueFileSync(project, target, false);
-        }
-        return next;
-      });
+      const checked = validateWorkspacePath(p);
+      if (!checked.valid) return;
+      const norm = checked.path;
+      const curFiles = filesRef.current;
+      const exists = curFiles.some((f) => normalizePath(f.path) === norm);
+      const next = exists
+        ? curFiles.map((f) => (normalizePath(f.path) === norm ? { ...f, content: c, updatedAt: Date.now() } : f))
+        : [...curFiles, { path: norm, content: c, mimeType: guessMimeType(norm), updatedAt: Date.now() }];
+      filesRef.current = next;
+      setFiles(next);
+      scheduleAutoSave(next, openTabsRef.current, activeTabRef.current, languageRef.current);
+      if (projectRef.current) {
+        const target = next.find((f) => normalizePath(f.path) === norm);
+        if (target) queueFileSync(projectRef.current, target, false);
+      }
     },
-    deletePath: (p: string) => handleDeletePath(p, false),
-    createFolder: (p: string) => handleCreateFolder(p),
-    renamePath: (a: string, b: string) => handleRenamePath(a, b, false),
+    deletePath: (p: string, opts?: { recursive?: boolean }): { ok: boolean; error?: string } => {
+      const checked = validateWorkspacePath(p);
+      if (!checked.valid) {
+        return { ok: false, error: checked.error || 'Invalid path.' };
+      }
+      const target = checked.path;
+      const curProj = projectRef.current;
+      const curFiles = filesRef.current;
+      if (!curProj) return { ok: false, error: 'No active project.' };
+      const prefix = `${target}/`;
+      const isFile = curFiles.some((f) => normalizePath(f.path) === target);
+      const isFolder =
+        curProj.folders.some((d) => normalizePath(d) === target || normalizePath(d).startsWith(prefix)) ||
+        curFiles.some((f) => normalizePath(f.path).startsWith(prefix));
+      if (!isFile && !isFolder) {
+        return { ok: false, error: 'No such file or directory' };
+      }
+      if (isFolder && !opts?.recursive) {
+        return { ok: false, error: 'Is a directory (use rm -r)' };
+      }
+      void handleDeletePath(target, isFolder);
+      return { ok: true };
+    },
+    createFolder: (p: string) => {
+      void handleCreateFolder(p);
+    },
+    renamePath: (a: string, b: string) => {
+      const curProj = projectRef.current;
+      const normA = normalizePath(a);
+      const prefix = `${normA}/`;
+      const isFolder =
+        Boolean(curProj?.folders.some((d) => normalizePath(d) === normA || normalizePath(d).startsWith(prefix))) ||
+        filesRef.current.some((f) => normalizePath(f.path).startsWith(prefix));
+      void handleRenamePath(a, b, isFolder);
+    },
     runFile: (p: string) => {
       runTarget(p);
     },
@@ -1757,10 +2421,11 @@ export default function App(): React.ReactElement {
     },
     clearTerminal: () => terminalHandleRef.current?.clear(),
     gitStatusText: () => {
-      if (!gitRepo) return 'Git repo not initialized.';
-      const st = computeGitStatus(gitRepo, files);
-      if (st.length === 0) return `On branch ${gitRepo.branch}\nnothing to commit, working tree clean`;
-      return `On branch ${gitRepo.branch}\n` + st.map((s) => `  [${s.staged ? 'staged' : 'unstaged'}] ${s.status}: ${s.path}`).join('\n');
+      const repo = gitRepoRef.current;
+      if (!repo) return 'Git repo not initialized.';
+      const st = computeGitStatus(repo, filesRef.current);
+      if (st.length === 0) return `On branch ${repo.branch}\nnothing to commit, working tree clean`;
+      return `On branch ${repo.branch}\n` + st.map((s) => `  [${s.staged ? 'staged' : 'unstaged'}] ${s.status}: ${s.path}`).join('\n');
     },
   });
 
@@ -2053,6 +2718,9 @@ export default function App(): React.ReactElement {
             onCreateFolder={handleCreateFolder}
             onRenamePath={handleRenamePath}
             onDeletePath={handleDeletePath}
+            onDeleteProject={() => {
+              void handleDeleteProject(project.id);
+            }}
             onDuplicateFile={handleDuplicateFile}
             onDownloadFile={downloadSingleFile}
             onUploadFiles={handleUploadFiles}
@@ -2273,6 +2941,7 @@ export default function App(): React.ReactElement {
           isFullscreen={isFullscreen}
           compact={isTablet}
           onSelectProject={handleSwitchProject}
+          onDeleteProject={requestDeleteProject}
           onNewProject={() => setShowNewProject(true)}
           onChangeLanguage={(nextLang) => {
             setLanguage(nextLang);
@@ -2557,17 +3226,7 @@ export default function App(): React.ReactElement {
             notify(`Restore failed: ${(err as Error).message}`, 'error');
           }
         }}
-        onDeleteProject={async (id) => {
-          if (projects.length <= 1) return;
-          await deleteProject(id);
-          const remaining = await listProjects();
-          setProjects(remaining);
-          if (project.id === id && remaining[0]) {
-            handleSwitchProject(remaining[0].id);
-          }
-          refreshStorageStats();
-          notify('Project deleted from local storage', 'info');
-        }}
+        onDeleteProject={requestDeleteProject}
         onResetAll={() =>
           setPromptDialog({
             mode: 'confirm',

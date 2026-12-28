@@ -1,5 +1,5 @@
 import { ProjectFile } from '../types/ide';
-import { dirname, joinPath, normalizePath } from '../utils/pathUtils';
+import { dirname, isProtectedSystemPath, isUnsafePath, joinPath, normalizePath } from '../utils/pathUtils';
 
 export interface ShellContext {
   cwd: string;
@@ -7,7 +7,7 @@ export interface ShellContext {
   files: ProjectFile[];
   folders: string[];
   createFile: (path: string, content: string) => void;
-  deletePath: (path: string) => void;
+  deletePath: (path: string, opts?: { recursive?: boolean }) => { ok: boolean; error?: string } | void;
   createFolder: (path: string) => void;
   renamePath: (oldPath: string, newPath: string) => void;
   runFile: (path: string) => void;
@@ -47,11 +47,13 @@ function splitArgs(input: string): string[] {
   return args;
 }
 
-function resolveShellPath(cwd: string, target: string): string {
+function resolveShellPath(cwd: string, target: string): string | null {
   if (!target || target === '.') return cwd;
   if (target === '/' || target === '~') return '';
-  if (target.startsWith('/')) return normalizePath(target.slice(1));
-  return normalizePath(cwd ? `${cwd}/${target}` : target);
+  if (target.includes('\0') || /^[a-zA-Z]:/.test(target.replace(/\\/g, '/'))) return null;
+  const raw = target.startsWith('/') ? target.slice(1) : cwd ? `${cwd}/${target}` : target;
+  if (isUnsafePath(raw)) return null;
+  return normalizePath(raw);
 }
 
 function parseUnquotedRedirect(input: string): { cmdPart: string; op: '>' | '>>'; targetRaw: string } | null {
@@ -103,11 +105,13 @@ export function executeShellScript(scriptContent: string, ctx: ShellContext): Sh
         if (!liveFolders.includes(norm)) liveFolders = [...liveFolders, norm];
         ctx.createFolder(norm);
       },
-      deletePath: (p) => {
+      deletePath: (p, opts) => {
         const norm = normalizePath(p);
+        const res = ctx.deletePath(norm, opts);
+        if (res && !res.ok) return res;
         liveFiles = liveFiles.filter((f) => normalizePath(f.path) !== norm && !normalizePath(f.path).startsWith(`${norm}/`));
         liveFolders = liveFolders.filter((d) => normalizePath(d) !== norm && !normalizePath(d).startsWith(`${norm}/`));
-        ctx.deletePath(norm);
+        return res;
       },
       renamePath: (a, b) => {
         const from = normalizePath(a);
@@ -140,7 +144,7 @@ export function executeShellCommand(line: string, ctx: ShellContext): ShellResul
     const { cmdPart, op, targetRaw } = redirect;
     const inner = executeShellCommand(cmdPart, ctx);
     const target = resolveShellPath(ctx.cwd, targetRaw);
-    if (!target) {
+    if (!target || isProtectedSystemPath(target)) {
       return { stdout: [], stderr: ['Invalid redirect target path.'], nextCwd, handled: true };
     }
     const existing = ctx.files.find((f) => normalizePath(f.path) === target);
@@ -211,6 +215,10 @@ export function executeShellCommand(line: string, ctx: ShellContext): ShellResul
 
     case 'cd': {
       const target = resolveShellPath(ctx.cwd, args[0] || '');
+      if (target === null) {
+        stderr.push(`cd: ${args[0]}: Path escapes workspace root`);
+        break;
+      }
       if (!target) {
         nextCwd = '';
         break;
@@ -225,6 +233,10 @@ export function executeShellCommand(line: string, ctx: ShellContext): ShellResul
 
     case 'ls': {
       const target = resolveShellPath(ctx.cwd, args.find((a) => !a.startsWith('-')) || '');
+      if (target === null) {
+        stderr.push(`ls: cannot access '${args[0]}': Path escapes workspace root`);
+        break;
+      }
       const prefix = target ? `${target}/` : '';
       const entries = new Set<string>();
 
@@ -243,9 +255,13 @@ export function executeShellCommand(line: string, ctx: ShellContext): ShellResul
           if (rest) entries.add(`${rest.split('/')[0]}/`);
         }
       }
-      if (entries.size === 0 && target) {
+      const targetExistsAsDir =
+        !target ||
+        ctx.folders.some((d) => normalizePath(d) === target || normalizePath(d).startsWith(prefix)) ||
+        ctx.files.some((f) => normalizePath(f.path).startsWith(prefix));
+      if (!targetExistsAsDir) {
         stderr.push(`ls: cannot access '${args[0]}': No such file or directory`);
-      } else {
+      } else if (entries.size > 0) {
         stdout.push(Array.from(entries).sort().join('  '));
       }
       break;
@@ -270,6 +286,10 @@ export function executeShellCommand(line: string, ctx: ShellContext): ShellResul
         break;
       }
       const target = resolveShellPath(ctx.cwd, args[0]);
+      if (!target) {
+        stderr.push(`cat: ${args[0]}: Invalid path`);
+        break;
+      }
       const file = ctx.files.find((f) => normalizePath(f.path) === target);
       if (!file) stderr.push(`cat: ${args[0]}: No such file`);
       else stdout.push(...file.content.split('\n'));
@@ -284,7 +304,12 @@ export function executeShellCommand(line: string, ctx: ShellContext): ShellResul
         stderr.push('head: missing file operand');
         break;
       }
-      const file = ctx.files.find((f) => normalizePath(f.path) === resolveShellPath(ctx.cwd, targetArg));
+      const target = resolveShellPath(ctx.cwd, targetArg);
+      if (!target) {
+        stderr.push(`head: ${targetArg}: Invalid path`);
+        break;
+      }
+      const file = ctx.files.find((f) => normalizePath(f.path) === target);
       if (!file) stderr.push(`head: ${targetArg}: No such file`);
       else stdout.push(...file.content.split('\n').slice(0, count));
       break;
@@ -295,7 +320,12 @@ export function executeShellCommand(line: string, ctx: ShellContext): ShellResul
         stderr.push('wc: missing file operand');
         break;
       }
-      const file = ctx.files.find((f) => normalizePath(f.path) === resolveShellPath(ctx.cwd, args[0]));
+      const target = resolveShellPath(ctx.cwd, args[0]);
+      if (!target) {
+        stderr.push(`wc: ${args[0]}: Invalid path`);
+        break;
+      }
+      const file = ctx.files.find((f) => normalizePath(f.path) === target);
       if (!file) stderr.push(`wc: ${args[0]}: No such file`);
       else {
         const lines = file.content.split('\n').length;
@@ -311,7 +341,11 @@ export function executeShellCommand(line: string, ctx: ShellContext): ShellResul
         break;
       }
       const pattern = args[0];
-      const fileFilter = args[1] ? resolveShellPath(ctx.cwd, args[1]) : null;
+      const fileFilter = args[1] ? resolveShellPath(ctx.cwd, args[1]) : undefined;
+      if (args[1] && !fileFilter) {
+        stderr.push(`grep: ${args[1]}: Invalid path`);
+        break;
+      }
       const candidates = fileFilter
         ? ctx.files.filter((f) => normalizePath(f.path) === fileFilter)
         : ctx.files;
@@ -344,6 +378,10 @@ export function executeShellCommand(line: string, ctx: ShellContext): ShellResul
         break;
       }
       const target = resolveShellPath(ctx.cwd, args[0]);
+      if (!target || isProtectedSystemPath(target)) {
+        stderr.push(`touch: invalid path '${args[0]}'`);
+        break;
+      }
       if (!ctx.files.some((f) => normalizePath(f.path) === target)) {
         ctx.createFile(target, '');
       }
@@ -358,20 +396,67 @@ export function executeShellCommand(line: string, ctx: ShellContext): ShellResul
         break;
       }
       const target = resolveShellPath(ctx.cwd, dirArg);
+      if (!target || isProtectedSystemPath(target)) {
+        stderr.push(`mkdir: invalid path '${dirArg}'`);
+        break;
+      }
       ctx.createFolder(target);
       stdout.push(`created directory ${target}/`);
       break;
     }
 
     case 'rm': {
-      const targetArg = args.find((a) => !a.startsWith('-'));
-      if (!targetArg) {
+      let recursive = false;
+      let force = false;
+      const targetArgs: string[] = [];
+      for (const a of args) {
+        if (a.startsWith('-') && a.length > 1) {
+          if (a.includes('r') || a.includes('R')) recursive = true;
+          if (a.includes('f')) force = true;
+        } else {
+          targetArgs.push(a);
+        }
+      }
+      if (targetArgs.length === 0) {
         stderr.push('rm: missing operand');
         break;
       }
-      const target = resolveShellPath(ctx.cwd, targetArg);
-      ctx.deletePath(target);
-      stdout.push(`removed ${target}`);
+      for (const targetArg of targetArgs) {
+        const target = resolveShellPath(ctx.cwd, targetArg);
+        if (target === null) {
+          stderr.push(`rm: cannot remove '${targetArg}': Path escapes workspace root`);
+          continue;
+        }
+        if (!target) {
+          stderr.push(`rm: cannot remove '${targetArg}': Refusing to remove workspace root`);
+          continue;
+        }
+        if (isProtectedSystemPath(target)) {
+          stderr.push(`rm: cannot remove '${target}': Protected system path`);
+          continue;
+        }
+        const prefix = `${target}/`;
+        const isFile = ctx.files.some((f) => normalizePath(f.path) === target);
+        const isFolder =
+          ctx.folders.some((d) => normalizePath(d) === target || normalizePath(d).startsWith(prefix)) ||
+          ctx.files.some((f) => normalizePath(f.path).startsWith(prefix));
+        if (!isFile && !isFolder) {
+          if (!force) {
+            stderr.push(`rm: cannot remove '${targetArg}': No such file or directory`);
+          }
+          continue;
+        }
+        if (isFolder && !recursive) {
+          stderr.push(`rm: cannot remove '${targetArg}': Is a directory (use rm -r)`);
+          continue;
+        }
+        const res = ctx.deletePath(target, { recursive });
+        if (res && !res.ok) {
+          stderr.push(`rm: cannot remove '${targetArg}': ${res.error || 'Operation failed'}`);
+        } else {
+          stdout.push(`removed ${target}`);
+        }
+      }
       break;
     }
 
@@ -382,6 +467,10 @@ export function executeShellCommand(line: string, ctx: ShellContext): ShellResul
       }
       const src = resolveShellPath(ctx.cwd, args[0]);
       const dst = resolveShellPath(ctx.cwd, args[1]);
+      if (!src || !dst || isProtectedSystemPath(src) || isProtectedSystemPath(dst)) {
+        stderr.push('mv: invalid source or destination path');
+        break;
+      }
       ctx.renamePath(src, dst);
       stdout.push(`moved ${src} -> ${dst}`);
       break;
@@ -394,6 +483,10 @@ export function executeShellCommand(line: string, ctx: ShellContext): ShellResul
       }
       const src = resolveShellPath(ctx.cwd, args[0]);
       const dst = resolveShellPath(ctx.cwd, args[1]);
+      if (!src || !dst || isProtectedSystemPath(dst)) {
+        stderr.push('cp: invalid source or destination path');
+        break;
+      }
       const file = ctx.files.find((f) => normalizePath(f.path) === src);
       if (!file) stderr.push(`cp: ${args[0]}: No such file`);
       else {
@@ -413,6 +506,10 @@ export function executeShellCommand(line: string, ctx: ShellContext): ShellResul
         break;
       }
       const target = resolveShellPath(ctx.cwd, fileArg);
+      if (!target) {
+        stderr.push(`${cmd}: invalid path '${fileArg}'`);
+        break;
+      }
       const exists = ctx.files.find((f) => normalizePath(f.path) === target);
       if (!exists) {
         stderr.push(`${cmd}: can't open file '${target}': No such file`);
@@ -448,6 +545,10 @@ export function executeShellCommand(line: string, ctx: ShellContext): ShellResul
     default: {
       if (cmd === 'bash' || cmd === 'sh') {
         const scriptPath = args[0] ? resolveShellPath(ctx.cwd, args[0]) : '';
+        if (!scriptPath) {
+          stderr.push(`${cmd}: ${args[0] || ''}: Invalid path`);
+          break;
+        }
         const scriptFile = ctx.files.find((f) => normalizePath(f.path) === scriptPath);
         if (!scriptFile) {
           stderr.push(`${cmd}: ${args[0] || ''}: No such file`);

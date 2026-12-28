@@ -119,7 +119,10 @@ export async function idbSaveProject(project: ProjectRecord): Promise<void> {
 
 export async function idbDeleteProject(projectId: string): Promise<void> {
   const db = await getDB();
-  const tx = db.transaction(['projects', 'files', 'git'], 'readwrite');
+  const tx = db.transaction(
+    ['projects', 'files', 'git', 'driveProjects', 'syncMeta', 'syncQueue'],
+    'readwrite'
+  );
   await tx.objectStore('projects').delete(projectId);
   await tx.objectStore('git').delete(projectId);
   const index = tx.objectStore('files').index('by-project');
@@ -127,6 +130,15 @@ export async function idbDeleteProject(projectId: string): Promise<void> {
   while (cursor) {
     await cursor.delete();
     cursor = await cursor.continue();
+  }
+  for (const storeName of ['driveProjects', 'syncMeta', 'syncQueue'] as const) {
+    let sc = await tx.objectStore(storeName).openCursor();
+    while (sc) {
+      if (sc.value.projectId === projectId) {
+        await sc.delete();
+      }
+      sc = await sc.continue();
+    }
   }
   await tx.done;
 }
@@ -309,6 +321,49 @@ export async function idbPutSyncQueueItem(item: SyncQueueItem): Promise<void> {
 export async function idbDeleteSyncQueueItem(id: string): Promise<void> {
   const db = await getDB();
   await db.delete('syncQueue', id);
+}
+
+export async function idbDeleteSyncQueueForProject(projectId: string): Promise<void> {
+  const db = await getDB();
+  const tx = db.transaction('syncQueue', 'readwrite');
+  let cur = await tx.objectStore('syncQueue').openCursor();
+  while (cur) {
+    if (cur.value.projectId === projectId) {
+      await cur.delete();
+    }
+    cur = await cur.continue();
+  }
+  await tx.done;
+}
+
+export async function idbDeleteSyncQueueForPath(
+  projectId: string,
+  targetPath: string,
+  isFolder: boolean
+): Promise<void> {
+  const clean = targetPath.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+  if (!clean) return;
+  const prefix = `${clean}/`;
+  const matches = (p?: string): boolean => {
+    if (!p) return false;
+    const norm = p.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+    return norm === clean || (isFolder && norm.startsWith(prefix));
+  };
+  const db = await getDB();
+  const tx = db.transaction('syncQueue', 'readwrite');
+  let cur = await tx.objectStore('syncQueue').openCursor();
+  while (cur) {
+    const val = cur.value;
+    if (
+      val.projectId === projectId &&
+      val.op !== 'create-project' &&
+      (matches(val.path) || matches(val.oldPath))
+    ) {
+      await cur.delete();
+    }
+    cur = await cur.continue();
+  }
+  await tx.done;
 }
 
 export async function idbClearAccountSyncData(accountSub: string): Promise<void> {

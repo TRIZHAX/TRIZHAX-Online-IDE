@@ -15,6 +15,7 @@ import {
   Settings,
   Share2,
   Square,
+  Trash2,
   CheckCircle2,
   Loader2,
   AlertCircle,
@@ -39,6 +40,7 @@ interface TopBarProps {
   isFullscreen: boolean;
   compact?: boolean;
   onSelectProject: (id: string) => void;
+  onDeleteProject: (id: string) => void;
   onNewProject: () => void;
   onChangeLanguage: (lang: LanguageId) => void;
   onRun: () => void;
@@ -74,6 +76,7 @@ export function TopBar({
   isFullscreen,
   compact = false,
   onSelectProject,
+  onDeleteProject,
   onNewProject,
   onChangeLanguage,
   onRun,
@@ -174,22 +177,39 @@ export function TopBar({
                 </div>
                 <div className="max-h-60 overflow-y-auto space-y-0.5">
                   {projects.map((p) => (
-                    <button
+                    <div
                       key={p.id}
-                      type="button"
-                      onClick={() => {
-                        onSelectProject(p.id);
-                        setProjMenuOpen(false);
-                      }}
-                      className={`w-full text-left px-2.5 py-2 rounded-lg text-xs flex items-center justify-between gap-2 transition-colors cursor-pointer ${
+                      className={`w-full rounded-lg text-xs flex items-center justify-between gap-1 transition-colors ${
                         p.id === project.id
                           ? 'bg-cyan-500/20 text-cyan-200 border border-cyan-400/30'
-                          : 'text-slate-200 hover:bg-white/5'
+                          : 'text-slate-200 hover:bg-white/5 border border-transparent'
                       }`}
                     >
-                      <span className="truncate font-medium">{p.name}</span>
-                      <span className="text-[10px] text-slate-400 uppercase shrink-0">{p.storageBackend}</span>
-                    </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onSelectProject(p.id);
+                          setProjMenuOpen(false);
+                        }}
+                        className="flex-1 min-w-0 text-left px-2.5 py-2 flex items-center justify-between gap-2 cursor-pointer"
+                      >
+                        <span className="truncate font-medium">{p.name}</span>
+                        <span className="text-[10px] text-slate-400 uppercase shrink-0">{p.storageBackend}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setProjMenuOpen(false);
+                          onDeleteProject(p.id);
+                        }}
+                        className="p-1.5 mr-1 rounded text-slate-400 hover:text-rose-400 hover:bg-white/5 shrink-0 cursor-pointer"
+                        title={`Delete "${p.name}"`}
+                        aria-label={`Delete project ${p.name}`}
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
                   ))}
                 </div>
               </div>

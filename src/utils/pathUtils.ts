@@ -77,3 +77,47 @@ export function resolveRelativeImport(fromFile: string, specifier: string): stri
 export function sanitizeFileName(name: string): string {
   return name.replace(/[<>:"|?*\x00-\x1f]/g, '_').replace(/^\/+|\/+$/g, '').trim();
 }
+
+const PROTECTED_SYSTEM_DIRS = new Set(['.git', '.trizhax', '.system']);
+
+export function isProtectedSystemPath(input: string): boolean {
+  const norm = normalizePath(input);
+  if (!norm) return false;
+  const rootSeg = norm.split('/')[0];
+  return PROTECTED_SYSTEM_DIRS.has(rootSeg);
+}
+
+export function validateWorkspacePath(
+  input: string,
+  opts?: { allowProtected?: boolean }
+): { valid: boolean; path: string; error?: string } {
+  if (typeof input !== 'string') {
+    return { valid: false, path: '', error: 'Invalid path.' };
+  }
+  const trimmed = input.trim();
+  if (!trimmed) {
+    return { valid: false, path: '', error: 'Path cannot be empty.' };
+  }
+  if (trimmed.includes('\0')) {
+    return { valid: false, path: '', error: 'Path contains null bytes.' };
+  }
+  const replaced = trimmed.replace(/\\/g, '/');
+  if (/^[a-zA-Z]:/.test(replaced) || isUnsafePath(replaced)) {
+    return { valid: false, path: '', error: 'Path escapes the workspace root.' };
+  }
+  const rawSegments = replaced.split('/').filter(Boolean);
+  if (rawSegments.length === 0 || rawSegments.some((seg) => seg === '..' || seg === '.')) {
+    return { valid: false, path: '', error: 'Path cannot contain "." or ".." segments.' };
+  }
+  if (rawSegments.some((seg) => /[<>:"|?*\x00-\x1f]/.test(seg))) {
+    return { valid: false, path: '', error: 'Path contains invalid characters.' };
+  }
+  const norm = normalizePath(replaced);
+  if (!norm) {
+    return { valid: false, path: '', error: 'Path cannot be empty.' };
+  }
+  if (!opts?.allowProtected && isProtectedSystemPath(norm)) {
+    return { valid: false, path: norm, error: `"${norm}" is a protected system path.` };
+  }
+  return { valid: true, path: norm };
+}
